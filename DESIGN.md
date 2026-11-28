@@ -181,8 +181,6 @@ discord:
   enabled: false
   bot_token: ""
   allowed_user_id: ""
-loop:
-  max_turns_per_run: 64
 ```
 
 ### :loop

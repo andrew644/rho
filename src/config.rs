@@ -36,24 +36,6 @@ pub struct DiscordConfig {
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]
-pub struct LoopConfig {
-    #[serde(default = "default_max_turns")]
-    pub max_turns_per_run: usize,
-}
-
-fn default_max_turns() -> usize {
-    64
-}
-
-impl Default for LoopConfig {
-    fn default() -> Self {
-        Self {
-            max_turns_per_run: default_max_turns(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Deserialize, PartialEq)]
 pub struct CompactionConfig {
     #[serde(default = "default_true")]
     pub enabled: bool,
@@ -107,8 +89,6 @@ pub struct Config {
     #[serde(default)]
     pub discord: DiscordConfig,
     #[serde(default)]
-    pub loop_config: LoopConfig,
-    #[serde(default)]
     pub compaction: CompactionConfig,
 }
 
@@ -157,8 +137,6 @@ discord:
   enabled: true
   bot_token: tok
   allowed_user_id: "456"
-loop_config:
-  max_turns_per_run: 10
 compaction:
   enabled: false
   reserve_tokens: 8192
@@ -176,7 +154,6 @@ compaction:
         assert_eq!(cfg.theme, ThemeName::Dark);
         assert!(cfg.discord.enabled);
         assert_eq!(cfg.discord.allowed_user_id, "456");
-        assert_eq!(cfg.loop_config.max_turns_per_run, 10);
         assert!(!cfg.compaction.enabled);
         assert_eq!(cfg.compaction.reserve_tokens, 8192);
         assert_eq!(cfg.compaction.keep_recent_tokens, 4096);
@@ -202,6 +179,22 @@ discord:
     }
 
     #[test]
+    fn an_old_config_that_still_names_loop_config_still_loads() {
+        let yaml = r#"
+provider:
+  base_url: http://localhost:8000/v1
+model:
+  id: test-model
+loop_config:
+  max_turns_per_run: 10
+"#;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        std::fs::write(&path, yaml).unwrap();
+        assert!(Config::load_from(&path).is_ok());
+    }
+
+    #[test]
     fn applies_defaults() {
         let yaml = r#"
 provider:
@@ -217,7 +210,6 @@ model:
         assert_eq!(cfg.context_window, 200000);
         assert_eq!(cfg.theme, ThemeName::Dark);
         assert!(!cfg.discord.enabled);
-        assert_eq!(cfg.loop_config.max_turns_per_run, 64);
         assert!(cfg.compaction.enabled);
         assert_eq!(cfg.compaction.reserve_tokens, 16_384);
         assert_eq!(cfg.compaction.keep_recent_tokens, 20_000);

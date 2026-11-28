@@ -26,8 +26,6 @@ model:
 #   enabled: true
 #   bot_token: "..."
 #   allowed_user_id: "..."   # your Discord user id; restricts who may drive the agent
-# loop_config:
-#   max_turns_per_run: 64
 ```
 
 ## Run

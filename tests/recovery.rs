@@ -7,7 +7,7 @@ use tokio::net::TcpListener;
 
 use rho::agent::{Agent, AgentCommand, AgentEvent, Origin};
 use rho::config::{
-    CompactionConfig, Config, DiscordConfig, LoopConfig, ModelConfig, ProviderConfig, ThemeName,
+    CompactionConfig, Config, DiscordConfig, ModelConfig, ProviderConfig, ThemeName,
 };
 
 const TRUNCATED_TOOL_CALL_SSE: &str = concat!(
@@ -78,7 +78,6 @@ fn config(base_url: String) -> Config {
         theme: ThemeName::Dark,
         clipboard: Default::default(),
         discord: DiscordConfig::default(),
-        loop_config: LoopConfig::default(),
         compaction: CompactionConfig::default(),
     }
 }

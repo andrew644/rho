@@ -504,7 +504,7 @@ impl Agent {
         self.truncation_recovery_used = false;
         self.overflow_recovery_used = false;
         self.history = sanitize_history(&self.history);
-        for _ in 0..self.config.loop_config.max_turns_per_run {
+        loop {
             if self.cancelled() {
                 return Ok(());
             }
@@ -665,8 +665,6 @@ impl Agent {
                 self.send_usage(events);
             }
         }
-        self.error(events, "max turns reached without a final answer");
-        Ok(())
     }
 
     async fn execute_tool(&self, name: &str, raw_args: &str) -> Result<ToolResult, String> {
