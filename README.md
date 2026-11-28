@@ -71,6 +71,10 @@ cargo run
   the transcript (`! session persistence disabled: …`) rather than written to
   the stderr the TUI repaints. `rho -p` prints the same thing to stderr as a
   warning and still answers.
+- The whole transcript is mirrored to a daily log: `~/.config/rho/log/2026_02_14`
+  holds every line the window showed that day (prompts, answers, reasoning,
+  tool calls with their full output, compaction and Discord notes, errors),
+  each stamped with the time it appeared. A new day starts a new file.
 
 ### Clipboard
 

@@ -5,6 +5,7 @@ pub mod compaction;
 pub mod config;
 pub mod discord;
 pub mod history;
+pub mod log;
 pub mod loops;
 pub mod prompt;
 pub mod selection;

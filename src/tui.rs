@@ -21,6 +21,7 @@ use crate::agent::{AgentCommand, AgentEvent, Origin};
 use crate::clipboard::{Clipboard, ClipboardMode};
 use crate::config::ThemeName;
 use crate::discord::{Bridge, RemoteCommand};
+use crate::log::TranscriptLog;
 use crate::loops::parse_loop_spec;
 use crate::selection::{self, Anchor, Selection};
 use crate::session::{self, SessionInfo};
@@ -565,6 +566,7 @@ pub struct App {
     text_area: Rect,
     clipboard: Clipboard,
     notice: Option<(String, Instant)>,
+    log: TranscriptLog,
     discord: Option<Arc<Bridge>>,
     capture: Option<Capture>,
     remote_queue: VecDeque<(Origin, String)>,
@@ -581,6 +583,29 @@ impl App {
         theme: Theme,
         session_path: Option<String>,
     ) -> Self {
+        Self::with_log(
+            TranscriptLog::open(),
+            pwd,
+            model,
+            known_models,
+            templates,
+            context_window,
+            theme,
+            session_path,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_log(
+        mut log: TranscriptLog,
+        pwd: PathBuf,
+        model: String,
+        known_models: Vec<String>,
+        templates: Vec<Template>,
+        context_window: u32,
+        theme: Theme,
+        session_path: Option<String>,
+    ) -> Self {
         let welcome = format!(
             "rho v{} · model {model} · context {} tokens\npwd {}\nsession {}\n:help for commands · Esc interrupts · Ctrl+R toggles reasoning · Ctrl+O expands tool output · drag to select and copy",
             env!("CARGO_PKG_VERSION"),
@@ -588,12 +613,22 @@ impl App {
             pwd.display(),
             session_path.as_deref().unwrap_or("(new session)"),
         );
-        Self {
-            entries: vec![Entry {
-                text: welcome,
-                kind: Kind::Info,
+        log.record(kind_prefix(Kind::Info), &welcome, None);
+        let log_error = log.take_error();
+        let mut entries = vec![Entry {
+            text: welcome,
+            kind: Kind::Info,
+            output: None,
+        }];
+        if let Some(e) = log_error {
+            entries.push(Entry {
+                text: format!("session log unavailable: {e}"),
+                kind: Kind::Error,
                 output: None,
-            }],
+            });
+        }
+        Self {
+            entries,
             pending: None,
             input: String::new(),
             cursor: 0,
@@ -633,6 +668,7 @@ impl App {
             text_area: Rect::ZERO,
             clipboard: Clipboard::new(ClipboardMode::default()),
             notice: None,
+            log,
             discord: None,
             capture: None,
             remote_queue: VecDeque::new(),
@@ -738,19 +774,47 @@ impl App {
 
     fn push(&mut self, text: impl Into<String>, kind: Kind) {
         self.flush_pending();
-        self.entries.push(Entry {
+        let entry = Entry {
             text: text.into(),
             kind,
             output: None,
-        });
+        };
+        self.log_entry(&entry);
+        self.entries.push(entry);
         if self.follow {
             self.scroll_from_bottom = 0;
         }
     }
 
+    fn log_entry(&mut self, entry: &Entry) {
+        self.log.record(
+            kind_prefix(entry.kind),
+            &entry.text,
+            entry.output.as_deref(),
+        );
+    }
+
+    /// Logs a tool call that never reported back, so the log holds every line
+    /// the window showed even when a turn was interrupted mid-tool.
+    fn log_unfinished_tool(&mut self) {
+        let Some(i) = self.pending_tool else {
+            return;
+        };
+        if let Some(entry) = self
+            .entries
+            .get(i)
+            .filter(|e| e.kind == Kind::Tool && e.output.is_none())
+            .cloned()
+        {
+            self.log_entry(&entry);
+        }
+        self.pending_tool = None;
+    }
+
     fn flush_pending(&mut self) {
         if let Some(entry) = self.pending.take() {
             if !entry.text.trim().is_empty() {
+                self.log_entry(&entry);
                 self.entries.push(entry);
             }
         }
@@ -786,6 +850,7 @@ impl App {
             AgentEvent::ToolStarted { name, args } => {
                 self.current_tool = Some(name.clone());
                 self.flush_pending();
+                self.log_unfinished_tool();
                 self.entries.push(Entry {
                     text: format!("{name} {} …", summarize_args(&args)),
                     kind: Kind::Tool,
@@ -803,14 +868,21 @@ impl App {
             } => {
                 self.current_tool = None;
                 let mark = if is_error { "✗" } else { "✓" };
-                let entry = self
-                    .pending_tool
-                    .and_then(|i| self.entries.get_mut(i))
-                    .filter(|e| e.kind == Kind::Tool && e.output.is_none());
-                match entry {
-                    Some(entry) => {
+                let idx = self.pending_tool.filter(|i| {
+                    self.entries
+                        .get(*i)
+                        .is_some_and(|e| e.kind == Kind::Tool && e.output.is_none())
+                });
+                match idx {
+                    Some(i) => {
+                        let entry = &mut self.entries[i];
                         entry.text = format!("{} {mark}", entry.text.trim_end_matches(" …"));
                         entry.output = Some(output.trim_end().to_string());
+                        self.log.record(
+                            kind_prefix(entry.kind),
+                            &entry.text,
+                            entry.output.as_deref(),
+                        );
                     }
                     None => self.push(format!("{name} {mark}"), Kind::Tool),
                 }
@@ -820,6 +892,7 @@ impl App {
                 let streamed = self.pending.take();
                 match streamed {
                     Some(p) if !p.text.trim().is_empty() => {
+                        self.log_entry(&p);
                         self.entries.push(p);
                         self.scroll_from_bottom = 0;
                     }
@@ -856,6 +929,7 @@ impl App {
                 self.busy = false;
                 self.status = "idle".to_string();
                 self.current_tool = None;
+                self.log_unfinished_tool();
             }
             AgentEvent::Info(message) => {
                 self.push(message, Kind::Info);
@@ -1875,7 +1949,8 @@ mod tests {
     use super::*;
 
     fn test_app() -> App {
-        App::new(
+        App::with_log(
+            TranscriptLog::disabled(),
             PathBuf::from("/tmp"),
             "test-model".into(),
             vec!["test-model".into()],
@@ -1972,7 +2047,8 @@ mod tests {
     #[test]
     fn template_command_expands_before_submit() {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let mut app = App::new(
+        let mut app = App::with_log(
+            TranscriptLog::disabled(),
             PathBuf::from("/tmp"),
             "m".into(),
             vec!["m".into()],
@@ -2007,6 +2083,91 @@ mod tests {
             other => panic!("unexpected command: {other:?}"),
         }
         assert!(!app.busy);
+    }
+
+    #[test]
+    fn transcript_log_records_everything_the_window_shows() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::with_log(
+            TranscriptLog::at(dir.path().to_path_buf()),
+            PathBuf::from("/tmp"),
+            "test-model".into(),
+            vec![],
+            vec![],
+            128_000,
+            Theme::new(ThemeName::Dark),
+            None,
+        );
+        app.on_submit("build it", &tx);
+        app.on_event(AgentEvent::TextDelta("working".into()));
+        app.on_event(AgentEvent::ToolStarted {
+            name: "bash".into(),
+            args: "{\"command\":\"make\"}".into(),
+        });
+        app.on_event(AgentEvent::ToolFinished {
+            name: "bash".into(),
+            is_error: true,
+            output: "boom".into(),
+        });
+        app.on_event(AgentEvent::Info("compacted 12 messages".into()));
+        app.on_event(AgentEvent::Fault("a reply was refused".into()));
+        app.on_event(AgentEvent::AssistantDone {
+            text: "working".into(),
+            origin: Origin::Local,
+        });
+        let text = std::fs::read_to_string(
+            dir.path().join(crate::log::day_name(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs(),
+            )),
+        )
+        .unwrap();
+        for expected in [
+            "· rho v",
+            "❯ build it",
+            "working",
+            "# bash make ✗",
+            "  boom",
+            "· compacted 12 messages",
+            "! a reply was refused",
+        ] {
+            assert!(text.contains(expected), "missing {expected:?} in:\n{text}");
+        }
+    }
+
+    #[test]
+    fn transcript_log_records_an_interrupted_tool() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = App::with_log(
+            TranscriptLog::at(dir.path().to_path_buf()),
+            PathBuf::from("/tmp"),
+            "test-model".into(),
+            vec![],
+            vec![],
+            128_000,
+            Theme::new(ThemeName::Dark),
+            None,
+        );
+        app.on_event(AgentEvent::ToolStarted {
+            name: "read".into(),
+            args: "{\"path\":\"x\"}".into(),
+        });
+        app.on_event(AgentEvent::Idle {
+            origin: Origin::Local,
+        });
+        let day = dir
+            .path()
+            .read_dir()
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .find(|n| n.starts_with("20"))
+            .unwrap();
+        let text = std::fs::read_to_string(dir.path().join(day)).unwrap();
+        assert!(text.contains("# read x …"), "{text}");
     }
 
     #[test]
@@ -2417,6 +2578,7 @@ mod tests {
 mod wrap_tests {
     use super::{entry_lines, wrap_words, Entry, Kind, Theme};
     use crate::config::ThemeName;
+    use crate::log::TranscriptLog;
     use std::path::PathBuf;
 
     #[test]
@@ -2456,7 +2618,8 @@ mod wrap_tests {
 
     #[test]
     fn reasoning_entry_renders_as_one_block() {
-        let mut app = super::App::new(
+        let mut app = super::App::with_log(
+            TranscriptLog::disabled(),
             PathBuf::from("/tmp"),
             "m".into(),
             vec![],
@@ -2529,7 +2692,8 @@ mod draw_tests {
     use ratatui::backend::TestBackend;
 
     fn test_app() -> App {
-        App::new(
+        App::with_log(
+            TranscriptLog::disabled(),
             PathBuf::from("/tmp"),
             "test-model".into(),
             vec!["test-model".into()],
@@ -2675,7 +2839,8 @@ mod draw_tests {
 
     #[test]
     fn welcome_shows_version_model_context_pwd_session() {
-        let app = App::new(
+        let app = App::with_log(
+            TranscriptLog::disabled(),
             PathBuf::from("/home/user/repo"),
             "qwen4exp".into(),
             vec!["qwen4exp".into()],
@@ -2764,7 +2929,8 @@ mod remote_tests {
         let (outbox, answers) = mpsc::channel(8);
         let (signals, courtesies) = mpsc::channel(32);
         bridge.attach_delivery(outbox, Signals::new(signals, bridge.clone()));
-        let mut app = App::new(
+        let mut app = App::with_log(
+            TranscriptLog::disabled(),
             PathBuf::from("/tmp"),
             "test-model".into(),
             vec!["test-model".into()],
@@ -2972,7 +3138,8 @@ mod scroll_tests {
     use ratatui::backend::TestBackend;
 
     fn test_app() -> App {
-        App::new(
+        App::with_log(
+            TranscriptLog::disabled(),
             PathBuf::from("/tmp"),
             "test-model".into(),
             vec!["test-model".into()],
@@ -2998,7 +3165,8 @@ mod scroll_tests {
 
     #[test]
     fn pages_vertically_not_horizontally() {
-        let mut app = App::new(
+        let mut app = App::with_log(
+            TranscriptLog::disabled(),
             PathBuf::from("/tmp"),
             "m".into(),
             vec!["m".into()],
@@ -3046,7 +3214,8 @@ mod scroll_tests {
 
     #[test]
     fn scrolled_view_survives_streaming_output() {
-        let mut app = App::new(
+        let mut app = App::with_log(
+            TranscriptLog::disabled(),
             PathBuf::from("/tmp"),
             "m".into(),
             vec!["m".into()],
@@ -3088,7 +3257,8 @@ mod scroll_tests {
 
     #[test]
     fn wheel_scroll_detaches_and_reattaches_follow() {
-        let mut app = App::new(
+        let mut app = App::with_log(
+            TranscriptLog::disabled(),
             PathBuf::from("/tmp"),
             "m".into(),
             vec!["m".into()],
@@ -3120,7 +3290,8 @@ mod scroll_tests {
 
     #[test]
     fn scrollbar_appears_on_overflow_and_follows_scroll() {
-        let mut app = App::new(
+        let mut app = App::with_log(
+            TranscriptLog::disabled(),
             PathBuf::from("/tmp"),
             "m".into(),
             vec!["m".into()],
@@ -3144,7 +3315,8 @@ mod scroll_tests {
 
     #[test]
     fn no_scrollbar_when_content_fits() {
-        let mut app = App::new(
+        let mut app = App::with_log(
+            TranscriptLog::disabled(),
             PathBuf::from("/tmp"),
             "m".into(),
             vec!["m".into()],
@@ -3234,7 +3406,8 @@ mod scroll_tests {
 
     #[test]
     fn long_lines_wrap_within_width() {
-        let mut app = App::new(
+        let mut app = App::with_log(
+            TranscriptLog::disabled(),
             PathBuf::from("/tmp"),
             "m".into(),
             vec!["m".into()],
@@ -3256,7 +3429,8 @@ mod scroll_tests {
 
     #[test]
     fn different_kinds_are_separated_by_blank_line() {
-        let mut app = App::new(
+        let mut app = App::with_log(
+            TranscriptLog::disabled(),
             PathBuf::from("/tmp"),
             "m".into(),
             vec!["m".into()],
@@ -3307,7 +3481,8 @@ mod scroll_tests {
 
     #[test]
     fn ctrl_r_toggles_reasoning_visibility() {
-        let mut app = App::new(
+        let mut app = App::with_log(
+            TranscriptLog::disabled(),
             PathBuf::from("/tmp"),
             "m".into(),
             vec!["m".into()],
@@ -3342,7 +3517,8 @@ mod selection_tests {
     use ratatui::buffer::Buffer;
 
     fn test_app() -> App {
-        let mut app = App::new(
+        let mut app = App::with_log(
+            TranscriptLog::disabled(),
             PathBuf::from("/tmp"),
             "m".into(),
             vec!["m".into()],

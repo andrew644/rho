@@ -17,6 +17,7 @@ rho
 ├── agent       the agentic loop: user msg → stream → tool calls → results → repeat
 ├── loops       :loop command: forever | N times | duration | until-condition prompt
 ├── session     JSONL session persistence per working directory (:new :resume :session :name, --continue)
+├── log         daily transcript log: every window line appended to ~/.config/rho/log/YYYY_MM_DD
 ├── compaction  token estimation + cut-point logic for :compact and auto-compaction
 ├── templates   prompt templates: markdown files → colon commands with $1/$@ substitutions
 ├── discord     remote control via Discord (gateway websocket + REST send)
@@ -74,6 +75,17 @@ Every conversation is saved automatically as JSONL (`header` record +
 directory. `:new`, `:resume [n]`, `:session`, `:name`, and `rho --continue`
 manage sessions; resumed sessions rebuild the history under a freshly built
 system prompt for the current working directory.
+
+### Transcript log
+
+The window is also written to disk as text: every line the transcript shows —
+user prompts, assistant answers, reasoning, tool calls with their full output,
+compaction notes, errors and faults — is appended, timestamped, to one file
+per day under `~/.config/rho/log/`, named by date (`2026_02_14`). The log uses
+the window's own prefixes (`❯`, `∴`, `#`, `!`, `·`) and keeps tool output that
+the window caps. A day that begins mid-session opens a fresh file; a log that
+cannot be written is announced once in the transcript, and the window carries
+on without it.
 
 ### :pwd
 
