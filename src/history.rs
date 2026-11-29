@@ -12,7 +12,8 @@ fn is_tool_result(message: &Message) -> bool {
 
 /// Repair a history so every request built from it is accepted by strict
 /// chat-completions servers: assistant messages carry content or tool calls,
-/// every tool call is answered exactly once, and no tool result is orphaned.
+/// tool call arguments are valid JSON, every tool call is answered exactly
+/// once, and no tool result is orphaned.
 pub fn sanitize_history(history: &[Message]) -> Vec<Message> {
     let mut out: Vec<Message> = Vec::with_capacity(history.len());
     let mut pending: Vec<String> = Vec::new();
@@ -48,6 +49,13 @@ pub fn sanitize_history(history: &[Message]) -> Vec<Message> {
         }
 
         let mut assistant = message.clone();
+        if let Some(tool_calls) = assistant.tool_calls.as_mut() {
+            for call in tool_calls.iter_mut() {
+                if serde_json::from_str::<serde_json::Value>(&call.function.arguments).is_err() {
+                    call.function.arguments = "{}".to_string();
+                }
+            }
+        }
         let calls: Vec<String> = assistant
             .tool_calls
             .iter()
@@ -118,6 +126,29 @@ mod tests {
         };
         let fixed = sanitize_history(&[Message::user("hi"), broken]);
         assert_eq!(fixed[1].content.as_deref(), Some(""));
+    }
+
+    #[test]
+    fn repairs_truncated_tool_call_arguments() {
+        let mut broken = assistant_calls(&["c1"]);
+        broken.tool_calls.as_mut().unwrap()[0].function.arguments =
+            "{\"path\":\"/tmp/x\",\"content\":\"# Doc broken mid".to_string();
+        let repaired = sanitize_history(&[Message::user("hi"), broken]);
+        assert_eq!(
+            repaired[1].tool_calls.as_ref().unwrap()[0]
+                .function
+                .arguments,
+            "{}"
+        );
+    }
+
+    #[test]
+    fn keeps_valid_tool_call_arguments_unchanged() {
+        let mut valid = assistant_calls(&["c1"]);
+        valid.tool_calls.as_mut().unwrap()[0].function.arguments =
+            "{\"path\":\"/tmp/x\"}".to_string();
+        let repaired = sanitize_history(&[valid.clone(), Message::tool_result("c1", "ok")]);
+        assert_eq!(repaired, vec![valid, Message::tool_result("c1", "ok")]);
     }
 
     #[test]
