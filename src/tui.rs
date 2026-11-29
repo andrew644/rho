@@ -323,6 +323,27 @@ struct InputLayout {
     cursor_col: usize,
 }
 
+/// Wraps one entry into transcript lines, adding the blank separator that
+/// goes between entries of a different kind.
+fn append_entry(
+    entry: &Entry,
+    width: usize,
+    show_reasoning: bool,
+    expand_tools: bool,
+    theme: &Theme,
+    prev_kind: &mut Option<Kind>,
+    lines: &mut Vec<Line<'static>>,
+) {
+    if !show_reasoning && entry.kind == Kind::Reasoning {
+        return;
+    }
+    if prev_kind.is_some_and(|k| k != entry.kind || entry.kind == Kind::Tool) {
+        lines.push(Line::from(""));
+    }
+    *prev_kind = Some(entry.kind);
+    lines.extend(entry_lines(entry, width, expand_tools, theme));
+}
+
 const BUILTIN_COMMANDS: [&str; 13] = [
     "compact", "discord", "exit", "help", "loop", "model", "name", "new", "pwd", "quit", "resume",
     "session", "stop",
@@ -547,6 +568,12 @@ pub struct App {
     follow: bool,
     last_rendered_lines: usize,
     last_scroll: usize,
+    transcript_cache: Vec<Line<'static>>,
+    cache_entries: usize,
+    cache_prefix_lines: Vec<usize>,
+    cache_prev_kind: Option<Kind>,
+    cache_width: usize,
+    cache_flags: (bool, bool),
     pwd: PathBuf,
     model: String,
     theme: Theme,
@@ -649,6 +676,12 @@ impl App {
             follow: true,
             last_rendered_lines: 0,
             last_scroll: 0,
+            transcript_cache: Vec::new(),
+            cache_entries: 0,
+            cache_prefix_lines: vec![0],
+            cache_prev_kind: None,
+            cache_width: 0,
+            cache_flags: (true, false),
             pwd,
             model,
             theme,
@@ -820,6 +853,34 @@ impl App {
         }
     }
 
+    fn reset_transcript_cache(&mut self) {
+        self.transcript_cache.clear();
+        self.cache_entries = 0;
+        self.cache_prefix_lines.clear();
+        self.cache_prefix_lines.push(0);
+        self.cache_prev_kind = None;
+    }
+
+    /// Drops cached transcript lines for entries at or after `idx`, for when
+    /// an already-drawn entry changes (a tool result landing late).
+    fn invalidate_transcript_from(&mut self, idx: usize) {
+        if self.cache_entries <= idx {
+            return;
+        }
+        let keep = self.cache_prefix_lines.get(idx).copied().unwrap_or(0);
+        self.transcript_cache.truncate(keep);
+        self.cache_entries = idx;
+        self.cache_prefix_lines.truncate(idx + 1);
+        self.cache_prev_kind = self.visible_kind_before(idx);
+    }
+
+    fn visible_kind_before(&self, idx: usize) -> Option<Kind> {
+        (0..idx).rev().find_map(|i| {
+            let entry = self.entries.get(i)?;
+            (!(!self.show_reasoning && entry.kind == Kind::Reasoning)).then_some(entry.kind)
+        })
+    }
+
     fn append_pending(&mut self, text: &str, kind: Kind) {
         match &mut self.pending {
             Some(entry) if entry.kind == kind => entry.text.push_str(text),
@@ -883,6 +944,7 @@ impl App {
                             &entry.text,
                             entry.output.as_deref(),
                         );
+                        self.invalidate_transcript_from(i);
                     }
                     None => self.push(format!("{name} {mark}"), Kind::Tool),
                 }
@@ -1426,6 +1488,7 @@ impl App {
     fn clear_transcript(&mut self) {
         self.entries.clear();
         self.pending = None;
+        self.reset_transcript_cache();
         self.clear_selection();
         if let Some(capture) = &mut self.capture {
             capture.base = 0;
@@ -1751,23 +1814,59 @@ impl App {
         let scrollbar_area = text_chunks[1];
         self.text_area = text_area;
         let width = text_area.width as usize;
-        let mut lines: Vec<Line> = Vec::new();
-        let mut prev_kind: Option<Kind> = None;
-        let mut append = |entry: &Entry, lines: &mut Vec<Line>| {
-            if !self.show_reasoning && entry.kind == Kind::Reasoning {
-                return;
-            }
-            if prev_kind.is_some_and(|k| k != entry.kind || entry.kind == Kind::Tool) {
-                lines.push(Line::from(""));
-            }
-            prev_kind = Some(entry.kind);
-            lines.extend(entry_lines(entry, width, self.expand_tools, &self.theme));
-        };
-        for entry in &self.entries {
-            append(entry, &mut lines);
+        if self.cache_width != width
+            || self.cache_flags != (self.show_reasoning, self.expand_tools)
+            || self.cache_entries > self.entries.len()
+        {
+            self.reset_transcript_cache();
+            self.cache_width = width;
+            self.cache_flags = (self.show_reasoning, self.expand_tools);
+        }
+        // Entries that can still change stay out of the cache: the last one
+        // (streams, pending pushes) and an open tool waiting on its output.
+        let bake_limit = self
+            .pending_tool
+            .map_or(self.entries.len(), |open| open.min(self.entries.len()));
+        let bake_upto = bake_limit.min(self.entries.len().saturating_sub(1));
+        let mut prev_kind = self.cache_prev_kind;
+        while self.cache_entries < bake_upto {
+            let entry = &self.entries[self.cache_entries];
+            append_entry(
+                entry,
+                width,
+                self.show_reasoning,
+                self.expand_tools,
+                &self.theme,
+                &mut prev_kind,
+                &mut self.transcript_cache,
+            );
+            self.cache_entries += 1;
+            self.cache_prefix_lines.push(self.transcript_cache.len());
+        }
+        self.cache_prev_kind = prev_kind;
+        let mut lines = self.transcript_cache.clone();
+        let mut prev_kind = self.cache_prev_kind;
+        for entry in &self.entries[self.cache_entries..] {
+            append_entry(
+                entry,
+                width,
+                self.show_reasoning,
+                self.expand_tools,
+                &self.theme,
+                &mut prev_kind,
+                &mut lines,
+            );
         }
         if let Some(pending) = &self.pending {
-            append(pending, &mut lines);
+            append_entry(
+                pending,
+                width,
+                self.show_reasoning,
+                self.expand_tools,
+                &self.theme,
+                &mut prev_kind,
+                &mut lines,
+            );
         }
         let new_lines = lines.len().saturating_sub(self.last_rendered_lines);
         let visible = text_area.height as usize;
@@ -3506,6 +3605,61 @@ mod scroll_tests {
         assert!(render(&mut app, 80, 24)
             .iter()
             .any(|l| l.contains("because reasons")));
+    }
+
+    #[test]
+    fn baked_transcript_lines_survive_new_entries() {
+        let mut app = test_app();
+        app.push("old message", Kind::User);
+        render(&mut app, 80, 24);
+        assert!(app.cache_entries > 0, "old entries should be cached");
+        for i in 0..5 {
+            app.push(format!("later {i}"), Kind::Info);
+        }
+        let screen = render(&mut app, 80, 24).join("");
+        assert!(screen.contains("old message"));
+        assert!(screen.contains("later 4"));
+    }
+
+    #[test]
+    fn cached_tool_output_rewraps_when_expanded() {
+        let mut app = test_app();
+        app.on_event(AgentEvent::ToolStarted {
+            name: "bash".into(),
+            args: "{\"command\":\"ls\"}".into(),
+        });
+        app.on_event(AgentEvent::ToolFinished {
+            name: "bash".into(),
+            is_error: false,
+            output: (0..30)
+                .map(|i| format!("line {i}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        });
+        app.push("after", Kind::Info);
+        render(&mut app, 80, 60);
+        assert!(app.cache_entries > 0, "tool entry should be cached");
+        let screen = render(&mut app, 80, 60).join("");
+        assert!(screen.contains("line 0"));
+        assert!(screen.contains("+10 lines (Ctrl+O to expand)"));
+        app.expand_tools = true;
+        let screen = render(&mut app, 80, 60).join("");
+        assert!(screen.contains("line 29"));
+        assert!(!screen.contains("Ctrl+O to expand"));
+    }
+
+    #[test]
+    fn streaming_pending_entry_redraws_beside_cached_history() {
+        let mut app = test_app();
+        app.push("cached question", Kind::User);
+        render(&mut app, 80, 24);
+        app.on_event(AgentEvent::TextDelta("first half".into()));
+        let screen = render(&mut app, 80, 24).join("");
+        assert!(screen.contains("first half"));
+        app.on_event(AgentEvent::TextDelta(" second half".into()));
+        let screen = render(&mut app, 80, 24).join("");
+        assert!(screen.contains("first half second half"));
+        assert!(screen.contains("cached question"));
     }
 }
 
