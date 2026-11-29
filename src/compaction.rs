@@ -3,6 +3,10 @@ use crate::types::Message;
 pub const RESERVE_TOKENS: usize = 16_384;
 pub const KEEP_RECENT_TOKENS: usize = 20_000;
 
+/// Rough token cost of the JSON envelope around each message (role, keys,
+/// separators) that raw character counting misses.
+const MESSAGE_OVERHEAD_TOKENS: usize = 8;
+
 pub fn estimate_message_tokens(message: &Message) -> usize {
     let content = message.content.as_deref().unwrap_or("").len();
     let reasoning = message.reasoning.as_deref().unwrap_or("").len();
@@ -12,7 +16,18 @@ pub fn estimate_message_tokens(message: &Message) -> usize {
         .flatten()
         .map(|c| c.function.name.len() + c.function.arguments.len() + c.id.len())
         .sum::<usize>();
-    (content + reasoning + calls).div_ceil(4)
+    (content + reasoning + calls).div_ceil(4) + MESSAGE_OVERHEAD_TOKENS
+}
+
+pub fn estimate_specs_tokens(tools: &[crate::types::ToolSpec]) -> usize {
+    tools
+        .iter()
+        .map(|t| {
+            serde_json::to_string(t)
+                .map(|s| s.len().div_ceil(4))
+                .unwrap_or(0)
+        })
+        .sum()
 }
 
 pub fn estimate_tokens(messages: &[Message]) -> usize {
@@ -49,6 +64,8 @@ pub fn find_cut_point(messages: &[Message], keep_recent_tokens: usize) -> Option
 
 pub const TOOL_RESULT_CHAR_LIMIT: usize = 2000;
 pub const TOOL_CALL_CHAR_LIMIT: usize = 500;
+const SUMMARY_TEXT_LIMIT: usize = 2000;
+const SUMMARY_MIN_TEXT_LIMIT: usize = 200;
 
 fn text_of(message: &Message) -> String {
     message.content.clone().unwrap_or_default()
@@ -74,33 +91,102 @@ fn role_label(role: &str) -> String {
     }
 }
 
-pub fn serialize_conversation(messages: &[Message]) -> String {
+fn serialize_block(message: &Message, text_limit: usize) -> String {
     let mut out = String::new();
-    for message in messages {
-        match message.role.as_str() {
-            "assistant" => {
-                let text = text_of(message);
-                if !text.trim().is_empty() {
-                    out.push_str(&format!("[Assistant]: {}\n", text.trim()));
-                }
-                for call in message.tool_calls.iter().flatten() {
-                    out.push_str(&format!(
-                        "[Assistant tool calls]: {}({})\n",
-                        call.function.name,
-                        truncate_chars(&call.function.arguments, TOOL_CALL_CHAR_LIMIT)
-                    ));
-                }
+    match message.role.as_str() {
+        "assistant" => {
+            let text = truncate_chars(&text_of(message), text_limit);
+            if !text.trim().is_empty() {
+                out.push_str(&format!("[Assistant]: {}\n", text.trim()));
             }
-            "tool" => out.push_str(&format!(
-                "[Tool result]: {}\n",
-                truncate_chars(&text_of(message), TOOL_RESULT_CHAR_LIMIT)
-            )),
-            other => out.push_str(&format!(
-                "[{}]: {}\n",
-                role_label(other),
-                text_of(message).trim()
-            )),
+            for call in message.tool_calls.iter().flatten() {
+                out.push_str(&format!(
+                    "[Assistant tool calls]: {}({})\n",
+                    call.function.name,
+                    truncate_chars(&call.function.arguments, TOOL_CALL_CHAR_LIMIT)
+                ));
+            }
         }
+        "tool" => out.push_str(&format!(
+            "[Tool result]: {}\n",
+            truncate_chars(&text_of(message), TOOL_RESULT_CHAR_LIMIT)
+        )),
+        other => out.push_str(&format!(
+            "[{}]: {}\n",
+            role_label(other),
+            truncate_chars(text_of(message).trim(), text_limit)
+        )),
+    }
+    out
+}
+
+pub fn serialize_conversation(messages: &[Message]) -> String {
+    messages
+        .iter()
+        .map(|m| serialize_block(m, usize::MAX))
+        .collect()
+}
+
+/// Serialize for the summarizer with a hard character budget. The summary
+/// request goes to the same model with the same window, so an unbounded
+/// transcript can overflow the very context compaction is trying to free.
+/// Text is capped first; if that is still not enough, whole middle sections
+/// are dropped, keeping the opening goal and the recent tail.
+pub fn serialize_conversation_bounded(messages: &[Message], max_chars: usize) -> String {
+    let mut text_limit = usize::MAX;
+    loop {
+        let blocks: Vec<String> = messages
+            .iter()
+            .map(|m| serialize_block(m, text_limit))
+            .collect();
+        let total: usize = blocks.iter().map(|b| b.chars().count()).sum();
+        if total <= max_chars {
+            return blocks.concat();
+        }
+        if text_limit <= SUMMARY_MIN_TEXT_LIMIT {
+            return omit_middle(&blocks, max_chars);
+        }
+        text_limit = if text_limit == usize::MAX {
+            SUMMARY_TEXT_LIMIT
+        } else {
+            (text_limit / 2).max(SUMMARY_MIN_TEXT_LIMIT)
+        };
+    }
+}
+
+fn omit_middle(blocks: &[String], max_chars: usize) -> String {
+    let cap = |b: &String| truncate_chars(b, max_chars);
+    let head_budget = max_chars / 4;
+    let mut head_end = 0usize;
+    let mut used = 0usize;
+    while head_end < blocks.len() {
+        let len = blocks[head_end].chars().count();
+        if used + len > head_budget {
+            break;
+        }
+        used += len;
+        head_end += 1;
+    }
+    let mut tail_start = blocks.len();
+    let mut used = 0usize;
+    while tail_start > head_end {
+        let len = blocks[tail_start - 1].chars().count();
+        if used + len > max_chars.saturating_sub(head_budget + 64) {
+            break;
+        }
+        used += len;
+        tail_start -= 1;
+    }
+    let omitted = tail_start - head_end;
+    let mut out = String::new();
+    for block in &blocks[..head_end] {
+        out.push_str(&cap(block));
+    }
+    if omitted > 0 {
+        out.push_str(&format!("[... {omitted} messages omitted ...]\n"));
+    }
+    for block in &blocks[tail_start..] {
+        out.push_str(&cap(block));
     }
     out
 }
@@ -111,8 +197,12 @@ without the original messages. Use these sections: Objective; Summary of work \
 done; Files and code touched; Key decisions and constraints; Open items and \
 next steps. Be factual and specific. Output only the summary.";
 
-pub fn build_summary_request(messages: &[Message], instructions: Option<&str>) -> Vec<Message> {
-    let conversation = serialize_conversation(messages);
+pub fn build_summary_request(
+    messages: &[Message],
+    instructions: Option<&str>,
+    max_chars: usize,
+) -> Vec<Message> {
+    let conversation = serialize_conversation_bounded(messages, max_chars);
     let mut task = format!(
         "Summarize the conversation below according to the required sections.\n\n\
          Conversation:\n{conversation}"
@@ -130,6 +220,30 @@ pub fn compacted_history(system: &Message, summary: &str, kept: &[Message]) -> V
     ];
     history.extend(kept.iter().cloned());
     history
+}
+
+pub const TRIM_NOTE: &str = "[Older messages were dropped to fit the context window.]";
+
+fn is_trim_note(message: &Message) -> bool {
+    message.role == "user"
+        && message
+            .content
+            .as_deref()
+            .is_some_and(|c| c.starts_with(TRIM_NOTE))
+}
+
+/// Last-resort shrink when the summarizer itself fails: drop the oldest
+/// messages and keep the newest tail, so an overflow never dead-ends the
+/// session. Refuses histories whose only removable messages are earlier trim
+/// notes, which a trim could not make smaller.
+pub fn force_trim_history(history: &[Message], keep_recent_tokens: usize) -> Option<Vec<Message>> {
+    let cut = find_cut_point(history, keep_recent_tokens)?;
+    if history[1..cut].iter().all(is_trim_note) {
+        return None;
+    }
+    let mut trimmed = vec![history[0].clone(), Message::user(TRIM_NOTE)];
+    trimmed.extend_from_slice(&history[cut..]);
+    Some(trimmed)
 }
 
 #[cfg(test)]
@@ -169,6 +283,20 @@ mod tests {
         };
         assert!(estimate_message_tokens(&with_calls) > 2);
         assert_eq!(estimate_tokens(&[]), 0);
+    }
+
+    #[test]
+    fn estimates_tool_specs_toward_request_size() {
+        let spec = crate::types::ToolSpec {
+            kind: "function".into(),
+            function: crate::types::ToolFunction {
+                name: "bash".into(),
+                description: "run a shell command".into(),
+                parameters: serde_json::json!({"command": "the command to run"}),
+            },
+        };
+        assert!(super::estimate_specs_tokens(&[spec]) > 0);
+        assert_eq!(super::estimate_specs_tokens(&[]), 0);
     }
 
     #[test]
@@ -250,7 +378,7 @@ mod tests {
 
     #[test]
     fn summary_request_has_instructions() {
-        let req = build_summary_request(&convo(), Some("focus on tests"));
+        let req = build_summary_request(&convo(), Some("focus on tests"), usize::MAX);
         assert_eq!(req.first().unwrap().role, "system");
         assert_eq!(req.last().unwrap().role, "user");
         assert!(req
@@ -260,7 +388,7 @@ mod tests {
             .as_deref()
             .unwrap()
             .contains("focus on tests"));
-        let req = build_summary_request(&convo(), None);
+        let req = build_summary_request(&convo(), None, usize::MAX);
         assert!(!req
             .last()
             .unwrap()
@@ -268,6 +396,62 @@ mod tests {
             .as_deref()
             .unwrap()
             .contains("Additional"));
+    }
+
+    #[test]
+    fn summary_request_respects_char_budget() {
+        let mut m = vec![Message::system("sys")];
+        for i in 0..200 {
+            m.push(Message::user(format!("user {i}: {}", "u".repeat(3_000))));
+            m.push(Message::assistant(format!("assistant {i}: {}", "a".repeat(3_000))));
+        }
+        let unbounded = serialize_conversation(&m);
+        assert!(unbounded.chars().count() > 100_000);
+        let bounded = serialize_conversation_bounded(&m, 10_000);
+        assert!(bounded.chars().count() <= 10_000 + 2_000);
+        assert!(bounded.contains("messages omitted"));
+        assert!(bounded.contains("user 0:"));
+        assert!(bounded.contains("assistant 199:"));
+    }
+
+    #[test]
+    fn force_trim_keeps_recent_tail_at_a_boundary() {
+        let mut m = vec![Message::system("sys")];
+        for i in 0..10 {
+            m.push(Message::user(format!("u{i}")));
+            m.push(Message::assistant(format!("a{i}")));
+        }
+        let trimmed = force_trim_history(&m, 5).unwrap();
+        assert_eq!(trimmed[0].role, "system");
+        assert!(trimmed[1].content.as_deref().unwrap().starts_with(TRIM_NOTE));
+        assert!(trimmed.len() < m.len());
+        assert!(matches!(trimmed.last().unwrap().role.as_str(), "user" | "assistant"));
+        assert!(estimate_tokens(&trimmed) < estimate_tokens(&m));
+    }
+
+    #[test]
+    fn force_trim_drops_history_behind_one_huge_message() {
+        let m = vec![
+            Message::system("s"),
+            Message::user("earlier work"),
+            Message::assistant("done"),
+            big_message("user", 40_000),
+        ];
+        let trimmed = force_trim_history(&m, 100).unwrap();
+        assert_eq!(trimmed.len(), 3);
+        assert_eq!(trimmed[2].content, m[3].content);
+    }
+
+    #[test]
+    fn force_trim_gives_up_when_nothing_to_drop() {
+        let m = vec![Message::system("s"), Message::user("u"), Message::assistant("a")];
+        assert_eq!(force_trim_history(&m, KEEP_RECENT_TOKENS), None);
+        let trimmed_once = vec![
+            Message::system("s"),
+            Message::user(TRIM_NOTE),
+            big_message("user", 40_000),
+        ];
+        assert_eq!(force_trim_history(&trimmed_once, 100), None);
     }
 
     #[test]
@@ -318,7 +502,7 @@ mod tests {
         m.push(Message::tool_result("c1", "x".repeat(30_000)));
         m.push(Message::assistant("done"));
 
-        let request = build_summary_request(&m, None);
+        let request = build_summary_request(&m, None, usize::MAX);
         assert_eq!(request.len(), 2);
         let task = request[1].content.as_deref().unwrap();
         assert!(task.contains("[User]: read the log"));

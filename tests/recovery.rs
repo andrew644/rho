@@ -367,3 +367,143 @@ async fn context_overflow_compacts_and_retries() {
         problems.lock().unwrap()
     );
 }
+
+const EMPTY_SUMMARY_SSE: &str = concat!(
+    "data: {\"choices\":[{\"index\":0,\"delta\":{}}]}\n\n",
+    "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+    "data: [DONE]\n\n"
+);
+
+#[tokio::test]
+async fn empty_summary_falls_back_to_dropping_messages() {
+    let state = std::env::temp_dir().join(format!("rho-sessions-c-{}", std::process::id()));
+    std::fs::create_dir_all(&state).unwrap();
+    std::env::set_var("XDG_STATE_HOME", &state);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let requests: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let problems: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let (server_requests, server_problems) = (requests.clone(), problems.clone());
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let Some(body) = read_request(&mut socket).await else {
+                continue;
+            };
+            let messages = body["messages"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            server_problems
+                .lock()
+                .unwrap()
+                .extend(sendable_problems(&messages));
+            let index = {
+                let mut seen = server_requests.lock().unwrap();
+                let index = seen.len();
+                seen.push(body);
+                index
+            };
+            match index {
+                0 => respond(&mut socket, FIRST_SSE).await,
+                1 => {
+                    let response = format!(
+                        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\n\
+                         Connection: close\r\n\r\n{OVERFLOW_BODY}"
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                }
+                2 => respond(&mut socket, EMPTY_SUMMARY_SSE).await,
+                _ => respond(&mut socket, PLAIN_SSE).await,
+            }
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let (tx, mut rx) = tokio::sync::broadcast::channel(256);
+    let mut config = config(format!("http://{addr}/v1"));
+    config.compaction.keep_recent_tokens = 50;
+    let (agent, _cancel) = Agent::spawn(config, dir.path().to_path_buf(), tx);
+
+    agent
+        .send(AgentCommand::Prompt {
+            text: "first question".to_string(),
+            origin: Origin::Local,
+        })
+        .unwrap();
+    let first = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if let AgentEvent::AssistantDone { text, .. } = rx.recv().await.unwrap() {
+                break text;
+            }
+        }
+    })
+    .await
+    .expect("first turn timed out");
+    assert_eq!(first, "FIRST");
+
+    agent
+        .send(AgentCommand::Prompt {
+            text: "second question".repeat(80),
+            origin: Origin::Local,
+        })
+        .unwrap();
+
+    let mut saw_overflow_note = false;
+    let mut saw_empty_summary = false;
+    let mut saw_trim = false;
+    let second = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            match rx.recv().await.unwrap() {
+                AgentEvent::Info(message) if message.contains("context overflow") => {
+                    saw_overflow_note = true;
+                }
+                AgentEvent::Error { message, .. } if message.contains("empty summary") => {
+                    saw_empty_summary = true;
+                }
+                AgentEvent::Info(message) if message.contains("dropped") => {
+                    saw_trim = true;
+                }
+                AgentEvent::AssistantDone { text, .. } => break text,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("second turn timed out");
+
+    assert!(saw_overflow_note, "expected a context overflow note");
+    assert!(
+        saw_empty_summary,
+        "expected the failed summary to be reported"
+    );
+    assert!(saw_trim, "expected the hard trim to be reported");
+    assert_eq!(second, "RECOVERED", "the session must continue after trim");
+    assert_eq!(requests.lock().unwrap().len(), 4);
+
+    agent
+        .send(AgentCommand::Prompt {
+            text: "third question".to_string(),
+            origin: Origin::Local,
+        })
+        .unwrap();
+    let third = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if let AgentEvent::AssistantDone { text, .. } = rx.recv().await.unwrap() {
+                break text;
+            }
+        }
+    })
+    .await
+    .expect("third turn timed out");
+    assert_eq!(third, "RECOVERED");
+    assert!(
+        problems.lock().unwrap().is_empty(),
+        "invalid requests: {:?}",
+        problems.lock().unwrap()
+    );
+}

@@ -8,7 +8,8 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use crate::client::{ApiError, Client, StreamEvent};
 use crate::compaction::{
-    build_summary_request, compacted_history, estimate_tokens, find_cut_point, should_compact,
+    build_summary_request, compacted_history, estimate_specs_tokens, estimate_tokens,
+    find_cut_point, force_trim_history, should_compact,
 };
 use crate::config::Config;
 use crate::history::sanitize_history;
@@ -436,7 +437,11 @@ impl Agent {
             return false;
         };
         let to_summarize = &self.history[1..cut];
-        let request = build_summary_request(to_summarize, instructions);
+        let max_chars = (self.config.context_window as usize)
+            .saturating_sub(self.config.compaction.reserve_tokens)
+            .saturating_mul(3)
+            .max(8_000);
+        let request = build_summary_request(to_summarize, instructions, max_chars);
         let before = estimate_tokens(&self.history);
         let result = self
             .client
@@ -481,11 +486,34 @@ impl Agent {
         }
     }
 
-    async fn maybe_autocompact(&mut self, events: &broadcast::Sender<AgentEvent>) {
+    /// Summarization needs a round trip that can itself fail; when it does,
+    /// drop the oldest messages outright so a context overflow never dead-ends
+    /// the session. Returns whether the history actually shrank.
+    fn force_trim(&mut self, events: &broadcast::Sender<AgentEvent>) -> bool {
+        let before = estimate_tokens(&self.history);
+        let Some(trimmed) =
+            force_trim_history(&self.history, self.config.compaction.keep_recent_tokens)
+        else {
+            return false;
+        };
+        let dropped = self.history.len() + 1 - trimmed.len();
+        self.history = trimmed;
+        let after = estimate_tokens(&self.history);
+        let _ = events.send(AgentEvent::Info(format!(
+            "dropped {dropped} old messages after compaction failed (~{before} → ~{after} tokens)"
+        )));
+        true
+    }
+
+    async fn maybe_autocompact(
+        &mut self,
+        events: &broadcast::Sender<AgentEvent>,
+        specs: &[crate::types::ToolSpec],
+    ) {
         if !self.config.compaction.enabled {
             return;
         }
-        let est = estimate_tokens(&self.history);
+        let est = estimate_tokens(&self.history) + estimate_specs_tokens(specs);
         if should_compact(
             est,
             self.config.context_window as usize,
@@ -508,7 +536,7 @@ impl Agent {
             if self.cancelled() {
                 return Ok(());
             }
-            self.maybe_autocompact(events).await;
+            self.maybe_autocompact(events, &specs).await;
             let request = sanitize_history(&self.history);
             let (stx, mut srx) = tokio::sync::mpsc::unbounded_channel::<StreamEvent>();
             let fwd = events.clone();
@@ -541,12 +569,19 @@ impl Agent {
                     if self.cancelled() {
                         return Ok(());
                     }
-                    if !self.overflow_recovery_used && is_context_overflow(&e) {
-                        self.overflow_recovery_used = true;
-                        let _ = events.send(AgentEvent::Info(
-                            "context overflow; compacting and retrying".to_string(),
-                        ));
-                        if self.compact_now(None, events, false).await {
+                    if is_context_overflow(&e) {
+                        let mut shrank = false;
+                        if !self.overflow_recovery_used {
+                            self.overflow_recovery_used = true;
+                            let _ = events.send(AgentEvent::Info(
+                                "context overflow; compacting and retrying".to_string(),
+                            ));
+                            shrank = self.compact_now(None, events, false).await;
+                        }
+                        if !shrank {
+                            shrank = self.force_trim(events);
+                        }
+                        if shrank {
                             continue;
                         }
                         self.error(
